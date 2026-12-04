@@ -128,7 +128,6 @@ jobs:
               'C:\Users\runneradmin\.m2',
               'C:\Users\runneradmin\.gradle'
             )
-            # Tambahkan folder Julia / AzCopy jika ada
             Get-ChildItem -Path 'C:\' -Filter 'julia*' -Directory | ForEach-Object { $bloatPaths += $_.FullName }
 
             $bloatPaths | Where-Object { Test-Path $_ } | ForEach-Object -Parallel {
@@ -149,38 +148,55 @@ jobs:
           $after = Get-SystemStats
           Write-Host ">>> SESUDAH OPTIMASI: RAM Kosong $($after.FreeRamGB) / $($after.TotalRamGB) GB | Disk C: Kosong $($after.FreeDiskGB) GB"
 
-      - name: Setup PowerShell, Roblox Studio & RDP 60FPS
+      - name: Buat User egandika, Setup PowerShell, Roblox Studio & RDP 60FPS
         shell: pwsh
         env:
+          RDP_USER: egandika
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Continue'
 
-          # 1. Set password user runneradmin
-          net user runneradmin "$env:RDP_PASSWORD"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "Gagal mengatur password. Pastikan RDP_PASSWORD minimal 10+ karakter dengan huruf besar, huruf kecil, angka, dan simbol."
+          # 1. Buat / update akun Administrator lokal: egandika
+          $secPass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          try {
+            if (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue) {
+              Set-LocalUser -Name $env:RDP_USER -Password $secPass -PasswordNeverExpires $true
+            } else {
+              New-LocalUser -Name $env:RDP_USER -Password $secPass -FullName "Egandika" -PasswordNeverExpires -AccountNeverExpires -ErrorAction Stop | Out-Null
+            }
+            Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+            Write-Host "User '$env:RDP_USER' berhasil dibuat dengan akses Administrator & Remote Desktop."
+          } catch {
+            Write-Error "Gagal membuat user '$env:RDP_USER': $($_.Exception.Message). Pastikan RDP_PASSWORD minimal 10+ karakter (kombinasi huruf besar, huruf kecil, angka, dan simbol, serta tidak mengandung kata 'egandika')."
             exit 1
           }
 
-          # 2. Optimasi PowerShell 5.1 & PowerShell 7 (Startup instan tanpa jeda telemetri/update check)
+          # Gunakan Public Desktop agar profil C:\Users\egandika dibuat bersih oleh Windows saat login pertama & semua shortcut langsung muncul
+          $publicDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+
+          # Siapkan folder kontrol sinyal stop yang bisa ditulis tanpa prompt UAC
+          $ctrlDir = "C:\ProgramData\rdp_control"
+          New-Item -ItemType Directory -Path $ctrlDir -Force | Out-Null
+          icacls $ctrlDir /grant "Everyone:(OI)(CI)F" /T /Q | Out-Null
+
+          # 2. Optimasi PowerShell 5.1 & PowerShell 7 secara global (untuk semua user termasuk egandika)
           [Environment]::SetEnvironmentVariable('POWERSHELL_TELEMETRY_OPTOUT', '1', 'Machine')
           [Environment]::SetEnvironmentVariable('POWERSHELL_UPDATECHECK', 'Off', 'Machine')
           [Environment]::SetEnvironmentVariable('DOTNET_CLI_TELEMETRY_OPTOUT', '1', 'Machine')
           Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope LocalMachine -Force -ErrorAction SilentlyContinue
 
-          $ps7ProfileDir = "C:\Users\runneradmin\Documents\PowerShell"
-          New-Item -ItemType Directory -Path $ps7ProfileDir -Force | Out-Null
-          Set-Content -Path "$ps7ProfileDir\Microsoft.PowerShell_profile.ps1" -Value @'
+          # Pasang global profile PowerShell 7 di $PSHOME agar egandika langsung mendapat optimasi tanpa pre-create folder profil
+          Set-Content -Path "$PSHOME\profile.ps1" -Value @'
           Set-PSReadLineOption -PredictionSource History -ErrorAction SilentlyContinue
-          $Host.UI.RawUI.WindowTitle = "PowerShell 7 (Optimized)"
+          $Host.UI.RawUI.WindowTitle = "PowerShell 7 - $env:USERNAME"
           '@
 
           # Buat shortcut PowerShell 7 di Desktop
           $wsh = New-Object -ComObject WScript.Shell
-          $psShortcut = $wsh.CreateShortcut("C:\Users\runneradmin\Desktop\PowerShell 7.lnk")
+          $psShortcut = $wsh.CreateShortcut("$publicDesktop\PowerShell 7.lnk")
           $psShortcut.TargetPath = (Get-Command pwsh).Source
-          $psShortcut.WorkingDirectory = "C:\Users\runneradmin\Desktop"
+          $psShortcut.WorkingDirectory = "%USERPROFILE%\Desktop"
           $psShortcut.Save()
 
           # 3. Persiapan lingkungan Roblox Studio
@@ -205,14 +221,14 @@ jobs:
             Start-Process -FilePath $wv2Installer -ArgumentList "/silent /install" -Wait
           }
 
-          # d) Pre-download Installer Resmi Roblox Studio langsung ke Desktop
+          # d) Pre-download Installer Resmi Roblox Studio langsung ke Desktop egandika (via Public Desktop)
           Write-Host "Mengunduh Roblox Studio Installer ke Desktop..."
           Invoke-WebRequest -Uri "https://setup.rbxcdn.com/RobloxStudioInstaller.exe" `
-                            -OutFile "C:\Users\runneradmin\Desktop\Install-RobloxStudio.exe" `
+                            -OutFile "$publicDesktop\Install-RobloxStudio.exe" `
                             -UseBasicParsing
 
           # e) Buat script sekali-klik untuk mengatur Grafik Roblox Studio agar ringan di CPU WARP Renderer
-          $studioTuneScript = "C:\Users\runneradmin\Desktop\Optimasi-Grafik-RobloxStudio.bat"
+          $studioTuneScript = "$publicDesktop\Optimasi-Grafik-RobloxStudio.bat"
           Set-Content -Path $studioTuneScript -Value @'
           @echo off
           echo Mengatur preset grafik ringan untuk Roblox Studio (CPU/RDP)...
@@ -230,12 +246,7 @@ jobs:
           pause
           '@
 
-          # 4. Optimasi Windows Visual Effects (Responsif untuk RDP)
-          $perfKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
-          New-Item -Path $perfKey -Force | Out-Null
-          Set-ItemProperty -Path $perfKey -Name 'VisualFXSetting' -Value 2
-
-          # 5. Konfigurasi RDP Low-Latency, 60 FPS, H.264/UDP & Anti-Disconnect
+          # 4. Konfigurasi RDP Low-Latency, 60 FPS, H.264/UDP & Anti-Disconnect
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
 
@@ -244,7 +255,6 @@ jobs:
 
           $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
           New-Item -Path $tsPolicy -Force | Out-Null
-          # Aktifkan H.264/AVC444, kompresi responsif, UDP+TCP, Audio & Clipboard, serta cegah sesi tertutup saat disconnect sementara
           Set-ItemProperty -Path $tsPolicy -Name 'AVC444ModePreferred' -Value 1 -Type DWord
           Set-ItemProperty -Path $tsPolicy -Name 'AVCHardwareEncodePreferred' -Value 1 -Type DWord
           Set-ItemProperty -Path $tsPolicy -Name 'bEnumerateHWBeforeSW' -Value 1 -Type DWord
@@ -257,9 +267,9 @@ jobs:
 
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
 
-          # 6. Buat shortcut utilitas di Desktop (Bersihkan RAM & Matikan RDP)
-          Set-Content -Path "C:\Users\runneradmin\Desktop\Matikan-RDP.bat" -Value "@echo off`r`necho Menghentikan sesi RDP...`r`necho stop > C:\stop_rdp.flag"
-          Set-Content -Path "C:\Users\runneradmin\Desktop\Legakan-RAM.bat" -Value "@echo off`r`necho Membersihkan cache memori...`r`npwsh -NoProfile -Command `"[System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); `$os = Get-CimInstance Win32_OperatingSystem; Write-Host ('RAM Tersedia: ' + [math]::Round(`$os.FreePhysicalMemory/1MB, 2) + ' GB') -ForegroundColor Green`"`r`npause"
+          # 5. Buat shortcut utilitas di Desktop (Legakan RAM & Matikan RDP)
+          Set-Content -Path "$publicDesktop\Matikan-RDP.bat" -Value "@echo off`r`necho Menghentikan sesi RDP...`r`necho stop > C:\ProgramData\rdp_control\stop_rdp.flag"
+          Set-Content -Path "$publicDesktop\Legakan-RAM.bat" -Value "@echo off`r`necho Membersihkan cache memori...`r`npwsh -NoProfile -Command `"[System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); `$os = Get-CimInstance Win32_OperatingSystem; Write-Host ('RAM Tersedia: ' + [math]::Round(`$os.FreePhysicalMemory/1MB, 2) + ' GB') -ForegroundColor Green`"`r`npause"
 
       - name: Info Koneksi & Tahan Sesi RDP
         shell: pwsh
@@ -278,13 +288,13 @@ jobs:
           Write-Host " RDP SIAP DIGUNAKAN (TUNED: POWERSHELL + ROBLOX STUDIO)"
           Write-Host "=========================================================="
           Write-Host " Tailscale IP   : $tsIp"
-          Write-Host " Username       : runneradmin"
+          Write-Host " Username       : egandika"
           Write-Host " Password       : (Sesuai secret RDP_PASSWORD)"
           Write-Host " RAM Tersedia   : $freeRam GB / $totalRam GB"
           Write-Host " Disk C Kosong  : $freeDisk GB"
           Write-Host " Durasi Maks    : $duration menit"
           Write-Host "=========================================================="
-          Write-Host "File yang sudah disiapkan di Desktop:"
+          Write-Host "File yang sudah disiapkan di Desktop egandika:"
           Write-Host " - Install-RobloxStudio.exe (Klik 2x setelah masuk RDP)"
           Write-Host " - Optimasi-Grafik-RobloxStudio.bat"
           Write-Host " - PowerShell 7.lnk"
@@ -292,7 +302,7 @@ jobs:
 
           $endTime = (Get-Date).AddMinutes($duration)
           while ((Get-Date) -lt $endTime) {
-            if (Test-Path "C:\stop_rdp.flag") {
+            if (Test-Path "C:\ProgramData\rdp_control\stop_rdp.flag") {
               Write-Host "Sesi dihentikan oleh user melalui Desktop shortcut."
               break
             }
