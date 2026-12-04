@@ -1,0 +1,302 @@
+name: Windows RDP Tuned (PowerShell + Roblox Studio)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_os:
+        description: 'Versi Windows Runner (windows-2022 paling stabil & ringan untuk Studio)'
+        required: true
+        default: 'windows-2022'
+        type: choice
+        options:
+          - windows-2022
+          - windows-2025
+          - windows-latest
+      duration_minutes:
+        description: 'Durasi sesi maksimal (menit, maks 350)'
+        required: true
+        default: '120'
+        type: string
+      deep_clean_disk:
+        description: 'Hapus bloatware CI (Android/VS/Haskell/dll) untuk legakan 50-75 GB Disk'
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  rdp:
+    runs-on: ${{ inputs.runner_os }}
+    timeout-minutes: 360
+
+    steps:
+      - name: Validasi Secrets
+        shell: pwsh
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
+            Write-Error "Secret TAILSCALE_AUTHKEY belum diatur di Settings -> Secrets and variables -> Actions."
+            exit 1
+          }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            Write-Error "Secret RDP_PASSWORD belum diatur di Settings -> Secrets and variables -> Actions."
+            exit 1
+          }
+
+      - name: Connect ke Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+
+      - name: Optimasi RAM, CPU & Penyimpanan (Debloat CI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue'
+
+          function Get-SystemStats {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $disk = Get-PSDrive C
+            [PSCustomObject]@{
+              FreeRamGB  = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+              TotalRamGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+              FreeDiskGB = [math]::Round($disk.Free / 1GB, 2)
+            }
+          }
+
+          $before = Get-SystemStats
+          Write-Host ">>> SEBELUM OPTIMASI: RAM Kosong $($before.FreeRamGB) / $($before.TotalRamGB) GB | Disk C: Kosong $($before.FreeDiskGB) GB"
+
+          # 1. Aktifkan Ultimate / High Performance Power Plan
+          $ultOut = powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null
+          if ($ultOut -match '([a-f0-9-]{36})') {
+            powercfg -setactive $Matches[1]
+          } else {
+            powercfg -setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+          }
+
+          # 2. Matikan Windows Defender Real-Time Monitoring agar PowerShell & ekstrak aset Roblox Studio tidak makan CPU/RAM
+          Set-MpPreference -DisableRealtimeMonitoring $true `
+                           -DisableIOAVProtection $true `
+                           -DisableBehaviorMonitoring $true `
+                           -DisableBlockAtFirstSeen $true `
+                           -DisableScriptScanning $true
+
+          # 3. Hentikan & matikan service database/CI berat yang memakan 2-4 GB RAM di background
+          $heavyServices = @(
+            'MSSQL*', 'SQLAgent*', 'SQLBrowser', 'SQLTelemetry*', 'SQLWriter',
+            'MySQL*', 'postgresql*', 'MongoDB*',
+            'docker', 'com.docker.service', 'containerd',
+            'W3SVC', 'WAS', 'iisadmin',
+            'WSearch', 'SysMain', 'wuauserv', 'UsoSvc', 'DiagTrack', 'Spooler', 'XblAuthManager', 'XblGameSave'
+          )
+          foreach ($pattern in $heavyServices) {
+            Get-Service -Name $pattern | Where-Object {
+              $_.Name -notmatch 'Tailscale|TermService|UmRdpService|SessionEnv|runner'
+            } | ForEach-Object {
+              Stop-Service -Name $_.Name -Force -NoWait
+              Set-Service -Name $_.Name -StartupType Disabled
+            }
+          }
+
+          # 4. Bersihkan folder toolchain CI raksasa secara paralel (Aman: tidak menyentuh PowerShell, .NET, Git, Edge/WebView2, atau System32)
+          if ("${{ inputs.deep_clean_disk }}" -eq "true") {
+            Write-Host "Membersihkan direktori CI yang tidak terpakai secara paralel..."
+            $bloatPaths = @(
+              'C:\Android',
+              'C:\hostedtoolcache',
+              'C:\ghcup',
+              'C:\msys64',
+              'C:\Miniconda',
+              'C:\Condabin',
+              'C:\Strawberry',
+              'C:\SeleniumWebDrivers',
+              'C:\aliyun-cli',
+              'C:\aws',
+              'C:\Maven',
+              'C:\Gradle',
+              'C:\php',
+              'C:\rust',
+              'C:\Program Files\Microsoft Visual Studio',
+              'C:\Program Files (x86)\Microsoft Visual Studio',
+              'C:\Program Files\PostgreSQL',
+              'C:\Program Files\MySQL',
+              'C:\Program Files\MongoDB',
+              'C:\Program Files\Microsoft SQL Server',
+              'C:\Users\runneradmin\.cargo',
+              'C:\Users\runneradmin\.rustup',
+              'C:\Users\runneradmin\.m2',
+              'C:\Users\runneradmin\.gradle'
+            )
+            # Tambahkan folder Julia / AzCopy jika ada
+            Get-ChildItem -Path 'C:\' -Filter 'julia*' -Directory | ForEach-Object { $bloatPaths += $_.FullName }
+
+            $bloatPaths | Where-Object { Test-Path $_ } | ForEach-Object -Parallel {
+              cmd.exe /c "rmdir /s /q `"$_`"" 2>$null
+            } -ThrottleLimit 8
+          }
+
+          # 5. Pastikan Virtual Memory (Pagefile) cukup besar untuk project besar Roblox Studio
+          $cs = Get-CimInstance -ClassName Win32_ComputerSystem
+          if (-not $cs.AutomaticManagedPagefile) {
+            Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $true }
+          }
+
+          [System.GC]::Collect()
+          [System.GC]::WaitForPendingFinalizers()
+          Start-Sleep -Seconds 2
+
+          $after = Get-SystemStats
+          Write-Host ">>> SESUDAH OPTIMASI: RAM Kosong $($after.FreeRamGB) / $($after.TotalRamGB) GB | Disk C: Kosong $($after.FreeDiskGB) GB"
+
+      - name: Setup PowerShell, Roblox Studio & RDP 60FPS
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          # 1. Set password user runneradmin
+          net user runneradmin "$env:RDP_PASSWORD"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Gagal mengatur password. Pastikan RDP_PASSWORD minimal 10+ karakter dengan huruf besar, huruf kecil, angka, dan simbol."
+            exit 1
+          }
+
+          # 2. Optimasi PowerShell 5.1 & PowerShell 7 (Startup instan tanpa jeda telemetri/update check)
+          [Environment]::SetEnvironmentVariable('POWERSHELL_TELEMETRY_OPTOUT', '1', 'Machine')
+          [Environment]::SetEnvironmentVariable('POWERSHELL_UPDATECHECK', 'Off', 'Machine')
+          [Environment]::SetEnvironmentVariable('DOTNET_CLI_TELEMETRY_OPTOUT', '1', 'Machine')
+          Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope LocalMachine -Force -ErrorAction SilentlyContinue
+
+          $ps7ProfileDir = "C:\Users\runneradmin\Documents\PowerShell"
+          New-Item -ItemType Directory -Path $ps7ProfileDir -Force | Out-Null
+          Set-Content -Path "$ps7ProfileDir\Microsoft.PowerShell_profile.ps1" -Value @'
+          Set-PSReadLineOption -PredictionSource History -ErrorAction SilentlyContinue
+          $Host.UI.RawUI.WindowTitle = "PowerShell 7 (Optimized)"
+          '@
+
+          # Buat shortcut PowerShell 7 di Desktop
+          $wsh = New-Object -ComObject WScript.Shell
+          $psShortcut = $wsh.CreateShortcut("C:\Users\runneradmin\Desktop\PowerShell 7.lnk")
+          $psShortcut.TargetPath = (Get-Command pwsh).Source
+          $psShortcut.WorkingDirectory = "C:\Users\runneradmin\Desktop"
+          $psShortcut.Save()
+
+          # 3. Persiapan lingkungan Roblox Studio
+          # a) Aktifkan Windows Audio Service (penting agar engine audio FMOD Roblox Studio tidak error/stutter)
+          Set-Service -Name 'AudioEndpointBuilder' -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name 'AudioEndpointBuilder' -ErrorAction SilentlyContinue
+          Set-Service -Name 'Audiosrv' -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name 'Audiosrv' -ErrorAction SilentlyContinue
+
+          # b) Matikan Windows Server IE Enhanced Security Configuration (agar OAuth login browser Roblox Studio tidak terblokir)
+          $ieAdminKey = 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}'
+          $ieUserKey  = 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}'
+          if (Test-Path $ieAdminKey) { Set-ItemProperty -Path $ieAdminKey -Name 'IsInstalled' -Value 0 }
+          if (Test-Path $ieUserKey)  { Set-ItemProperty -Path $ieUserKey  -Name 'IsInstalled' -Value 0 }
+
+          # c) Pastikan Microsoft Edge WebView2 Runtime tersedia (dibutuhkan oleh halaman Login & Start Page Roblox Studio)
+          $wv2 = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue
+          if (-not $wv2) {
+            Write-Host "Menginstal Microsoft Edge WebView2 Runtime..."
+            $wv2Installer = "$env:TEMP\MicrosoftEdgeWebview2Setup.exe"
+            Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $wv2Installer -UseBasicParsing
+            Start-Process -FilePath $wv2Installer -ArgumentList "/silent /install" -Wait
+          }
+
+          # d) Pre-download Installer Resmi Roblox Studio langsung ke Desktop
+          Write-Host "Mengunduh Roblox Studio Installer ke Desktop..."
+          Invoke-WebRequest -Uri "https://setup.rbxcdn.com/RobloxStudioInstaller.exe" `
+                            -OutFile "C:\Users\runneradmin\Desktop\Install-RobloxStudio.exe" `
+                            -UseBasicParsing
+
+          # e) Buat script sekali-klik untuk mengatur Grafik Roblox Studio agar ringan di CPU WARP Renderer
+          $studioTuneScript = "C:\Users\runneradmin\Desktop\Optimasi-Grafik-RobloxStudio.bat"
+          Set-Content -Path $studioTuneScript -Value @'
+          @echo off
+          echo Mengatur preset grafik ringan untuk Roblox Studio (CPU/RDP)...
+          powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+            "$cfgDir = Join-Path $env:LOCALAPPDATA 'Roblox'; New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null; " ^
+            "$xmlPath = Join-Path $cfgDir 'GlobalBasicSettings_13.xml'; " ^
+            "if (Test-Path $xmlPath) { " ^
+            "  $c = Get-Content $xmlPath -Raw; " ^
+            "  $c = $c -replace '(<token name=\"SavedQualityLevel\">)\d+(</token>)', '${1}2${2}'; " ^
+            "  Set-Content -Path $xmlPath -Value $c; " ^
+            "  Write-Host 'Berhasil mengoptimalkan GlobalBasicSettings_13.xml ke Quality Level 2!' -ForegroundColor Green " ^
+            "} else { " ^
+            "  Write-Host 'Jalankan & login Roblox Studio minimal 1x terlebih dahulu, atau atur di File -> Studio Settings -> Rendering -> Quality Level = Level 02.' -ForegroundColor Yellow " ^
+            "}"
+          pause
+          '@
+
+          # 4. Optimasi Windows Visual Effects (Responsif untuk RDP)
+          $perfKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+          New-Item -Path $perfKey -Force | Out-Null
+          Set-ItemProperty -Path $perfKey -Name 'VisualFXSetting' -Value 2
+
+          # 5. Konfigurasi RDP Low-Latency, 60 FPS, H.264/UDP & Anti-Disconnect
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
+
+          # Buka limit FPS RDP dari 30 FPS bawaan Server menjadi ~60 FPS (DWMFRAMEINTERVAL = 15 ms)
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' -Name 'DWMFRAMEINTERVAL' -Value 15 -Type DWord
+
+          $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $tsPolicy -Force | Out-Null
+          # Aktifkan H.264/AVC444, kompresi responsif, UDP+TCP, Audio & Clipboard, serta cegah sesi tertutup saat disconnect sementara
+          Set-ItemProperty -Path $tsPolicy -Name 'AVC444ModePreferred' -Value 1 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'AVCHardwareEncodePreferred' -Value 1 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'bEnumerateHWBeforeSW' -Value 1 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'SelectTransport' -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'fDisableClip' -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'fDisableAudio' -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'MaxDisconnectionTime' -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'MaxIdleTime' -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicy -Name 'fResetBroken' -Value 0 -Type DWord
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          # 6. Buat shortcut utilitas di Desktop (Bersihkan RAM & Matikan RDP)
+          Set-Content -Path "C:\Users\runneradmin\Desktop\Matikan-RDP.bat" -Value "@echo off`r`necho Menghentikan sesi RDP...`r`necho stop > C:\stop_rdp.flag"
+          Set-Content -Path "C:\Users\runneradmin\Desktop\Legakan-RAM.bat" -Value "@echo off`r`necho Membersihkan cache memori...`r`npwsh -NoProfile -Command `"[System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); `$os = Get-CimInstance Win32_OperatingSystem; Write-Host ('RAM Tersedia: ' + [math]::Round(`$os.FreePhysicalMemory/1MB, 2) + ' GB') -ForegroundColor Green`"`r`npause"
+
+      - name: Info Koneksi & Tahan Sesi RDP
+        shell: pwsh
+        run: |
+          $tsIp = (tailscale ip -4).Trim()
+          $os = Get-CimInstance Win32_OperatingSystem
+          $freeRam = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+          $totalRam = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+          $freeDisk = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
+
+          $duration = [int]"${{ inputs.duration_minutes }}"
+          if ($duration -gt 350) { $duration = 350 }
+          if ($duration -lt 5) { $duration = 5 }
+
+          Write-Host "=========================================================="
+          Write-Host " RDP SIAP DIGUNAKAN (TUNED: POWERSHELL + ROBLOX STUDIO)"
+          Write-Host "=========================================================="
+          Write-Host " Tailscale IP   : $tsIp"
+          Write-Host " Username       : runneradmin"
+          Write-Host " Password       : (Sesuai secret RDP_PASSWORD)"
+          Write-Host " RAM Tersedia   : $freeRam GB / $totalRam GB"
+          Write-Host " Disk C Kosong  : $freeDisk GB"
+          Write-Host " Durasi Maks    : $duration menit"
+          Write-Host "=========================================================="
+          Write-Host "File yang sudah disiapkan di Desktop:"
+          Write-Host " - Install-RobloxStudio.exe (Klik 2x setelah masuk RDP)"
+          Write-Host " - Optimasi-Grafik-RobloxStudio.bat"
+          Write-Host " - PowerShell 7.lnk"
+          Write-Host " - Legakan-RAM.bat & Matikan-RDP.bat"
+
+          $endTime = (Get-Date).AddMinutes($duration)
+          while ((Get-Date) -lt $endTime) {
+            if (Test-Path "C:\stop_rdp.flag") {
+              Write-Host "Sesi dihentikan oleh user melalui Desktop shortcut."
+              break
+            }
+            Start-Sleep -Seconds 10
+          }
+          Write-Host "Sesi RDP selesai."
+          
